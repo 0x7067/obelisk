@@ -303,11 +303,6 @@ const CODEX_DEDUP_BLOOM_PROBES = 6;
 // the next verification request; cooperative append still remains available.
 const CODEX_MAX_CURSOR_CHUNK_HASHES = 128;
 const CODEX_MAX_OPEN_CALLS = 4096;
-// A malformed completed JSONL line is a durable source defect: the checkpoint
-// must not advance over it. Thrown from parse() when a prior checkpoint
-// exists so the build's skipped-file diagnostics surface the frozen source;
-// whole-snapshot builds (no prior cursor) stay silent instead.
-const CODEX_MALFORMED_LINE_ERROR = 'Malformed JSONL line: incremental indexing is frozen until the source is repaired';
 
 interface CodexCursorState {
   v: number;
@@ -802,28 +797,28 @@ export function* parse(
   let sawAutoReviewModel = false;
   let sawUserMessageEvent = false;
   const scan = (start: number, collectAppendedResponses: boolean): {
-    lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean; malformed: boolean;
+    lineCount: number; completeLineCount: number; completeLineOffset: number; terminated: boolean;
   } => {
     let scannedLineNum = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineCount = start === 0 ? 0 : (appendCandidate ? prior!.lineCount : 0);
     let scannedCompleteLineOffset = start === 0 ? 0 : (appendCandidate ? prior!.completeLineOffset! : 0);
     let scannedTerminated = start === 0 ? true : (appendCandidate ? prior!.terminated : true);
-    let malformed = false;
     readSourceLines((line: string, lineTerminated: boolean, endOffset?: number) => {
       scannedTerminated = lineTerminated;
       if (!lineTerminated) return;
       scannedLineNum++;
       scannedCompleteLineCount++;
       if (endOffset !== undefined) scannedCompleteLineOffset = endOffset;
-      // Parse every completed record before emitting anything. A malformed
-      // complete JSONL line is not a partial tail and must not publish a
-      // replacement assembled from only a source prefix.
+      // A malformed completed line is skipped like Codex's own resume loader
+      // (`RolloutRecorder::load_rollout_items`) skips it: a writer killed
+      // mid-record leaves a torn fragment that the restarted writer
+      // newline-terminates and appends after, so the fragment never becomes a
+      // record. The line still counts, keeping later line-derived ids stable.
       let obj: any;
       try {
         obj = JSON.parse(line);
         if (metrics) metrics.jsonLinesParsed++;
       } catch {
-        malformed = true;
         return;
       }
       if (metaRecord === null && obj?.type === 'session_meta' && obj.payload?.id) {
@@ -864,7 +859,6 @@ export function* parse(
       completeLineCount: scannedCompleteLineCount,
       completeLineOffset: scannedCompleteLineOffset,
       terminated: scannedTerminated,
-      malformed,
     };
   };
   testHooks?.beforeScan?.();
@@ -872,17 +866,8 @@ export function* parse(
   testHooks?.afterScan?.();
   const afterScan = statSync(unit.key);
   // A read-time mutation is transient: keep the old cursor and let the next
-  // build retry. A malformed completed JSONL line is a durable source defect
-  // and fails closed. With a prior checkpoint the throw surfaces the frozen
-  // source through the build's skipped-file diagnostics while the per-unit
-  // rollback preserves the old cursor; without one (force rebuild, first
-  // sight of the source) the unit stays silent so a single corrupt archive
-  // file cannot block a whole-snapshot rebuild.
+  // build retry.
   if (!sameStat(stat, afterScan)) return _cursor;
-  if (scanResult.malformed) {
-    if (prior === null && (!compressed || _cursor === null)) return _cursor;
-    throw new Error(CODEX_MALFORMED_LINE_ERROR);
-  }
   const priorCompleteLineOffset = appendCandidate ? prior!.completeLineOffset! : null;
   if (priorCompleteLineOffset !== null && (afterScan.size < prior!.size || scanResult.completeLineOffset < priorCompleteLineOffset)) return _cursor;
   if (priorCompleteLineOffset !== null && scanResult.completeLineOffset === priorCompleteLineOffset) {
@@ -955,7 +940,6 @@ export function* parse(
     sawUserMessageEvent = false;
     scanResult = scan(0, false);
     if (!sameStat(stat, statSync(unit.key))) return _cursor;
-    if (scanResult.malformed) throw new Error(CODEX_MALFORMED_LINE_ERROR);
   }
   const { lineCount: lineNum, completeLineCount, completeLineOffset, terminated } = scanResult;
   const eventMessageBloom = fast ? priorEventBloom : emptyBloom();
@@ -1195,7 +1179,7 @@ export function* parse(
     try {
       processRecord(currentLine, JSON.parse(line));
       if (metrics) metrics.jsonLinesParsed++;
-    } catch { /* pre-scan already rejected malformed complete lines */ }
+    } catch { /* malformed completed line: skipped, as in the scan */ }
   }, {
     start: emitStart,
     onBytesRead: (bytes) => {

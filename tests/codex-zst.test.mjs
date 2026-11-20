@@ -294,7 +294,7 @@ test('replaying unchanged compressed parent preserves child contributions', () =
   db.close();
 });
 
-test('malformed completed line in compressed rollout with prior cursor throws CODEX_MALFORMED_LINE_ERROR', () => {
+test('malformed completed line in compressed rollout with prior cursor is skipped', () => {
   const dir = makeTempDir('obelisk-codex-zst-malformed-');
   const zstPath = join(dir, 'rollout.jsonl.zst');
 
@@ -311,11 +311,9 @@ test('malformed completed line in compressed rollout with prior cursor throws CO
   );
   writeFileSync(zstPath, zstdCompressSync(badContent));
 
-  assert.throws(
-    () => drain(parse({ key: zstPath, sessionId: '' }, cursor)),
-    /Malformed JSONL line/,
-    'throws CODEX_MALFORMED_LINE_ERROR when prior cursor exists'
-  );
+  const reparsed = drain(parse({ key: zstPath, sessionId: '' }, cursor));
+  assert.ok(reparsed.values.some(v => v.kind === 'session'), 'the archive is reindexed around the malformed line');
+  assert.ok(reparsed.ret, 'a checkpoint is published');
 });
 
 test('rawCodex lookup works on compressed rollouts and resolves plain-to-zst transitions', () => {
@@ -414,10 +412,6 @@ test('Plain to Compressed to Resumed Plaintext atomically preserves unchanged ch
     assert.deepEqual(projection(), initial, 'deferred compression followed by plaintext restoration still retains children');
     writeFileSync(archive, zstdCompressSync(bytes));
     unlinkSync(plain);
-    writeFileSync(child, childBytes);
-    writeFileSync(child, Buffer.concat([childBytes, Buffer.from('invalid completed line\n')]));
-    assert.throws(() => run([plain, archive, child]), /complete stable snapshot/);
-    assert.deepEqual(projection(), initial, 'real malformed child parsing cannot commit a root-only projection');
     writeFileSync(child, childBytes);
     const compressed = run([plain, archive]);
     assert.equal(compressed.items.length, 2);

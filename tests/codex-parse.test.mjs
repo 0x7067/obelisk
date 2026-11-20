@@ -279,42 +279,40 @@ test('codex parse() does not publish a suffix mutated after pre-scan', () => {
   assert.equal(second.ret, first.ret);
 });
 
-test('codex parse() fails closed on a malformed complete line and surfaces the freeze', () => {
+const TORN_LINE = '{"timestamp":"2026-06-10T10:00:02Z","ordinal":3,\n';
+const messageUuids = values => values.filter(v => v.kind === 'message').map(v => v.uuid);
+
+test('codex parse() skips a torn line appended after a checkpoint and indexes what follows', () => {
   const path = writeFixture([
     { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
     { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'valid prefix' } },
   ]);
   const first = drain(parse({ key: path, sessionId: '' }, null));
-  appendFileSync(path, '{not valid json}\n');
+  appendFileSync(path, TORN_LINE + JSON.stringify(
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:03Z', payload: { type: 'agent_message', message: 'after the torn line' } },
+  ) + '\n');
 
-  // A prior checkpoint exists: the throw surfaces the frozen source through
-  // the build's skipped-file diagnostics, and the per-unit rollback keeps the
-  // old cursor so the freeze semantics are unchanged. Typical cause: a torn
-  // write later completed by an append into a "complete but invalid" line.
-  assert.throws(
-    () => drain(parse({ key: path, sessionId: '' }, first.ret)),
-    /Malformed JSONL line: incremental indexing is frozen/,
-  );
+  const second = drain(parse({ key: path, sessionId: '' }, first.ret));
+  assert.deepEqual(messageUuids(second.values), [`codex:${META.id}:000004`],
+    'the record after the torn line keeps its physical line number');
+  assert.notEqual(second.ret, first.ret, 'the checkpoint advances past the torn line');
 
-  // The source is still corrupt: every rebuild keeps surfacing the defect
-  // instead of silently skipping it.
-  assert.throws(
-    () => drain(parse({ key: path, sessionId: '' }, first.ret)),
-    /Malformed JSONL line: incremental indexing is frozen/,
-  );
+  const third = drain(parse({ key: path, sessionId: '' }, second.ret));
+  assert.deepEqual(messageUuids(third.values), [], 'an unchanged source emits nothing new');
 });
 
-test('codex parse() stays silent on a malformed source without a prior checkpoint', () => {
-  // Whole-snapshot builds (force rebuild, first sight) have no prior cursor:
-  // one corrupt archive file must not block the rebuild.
+test('codex parse() indexes a source with a torn line on first sight', () => {
   const path = writeFixture([
     { type: 'session_meta', timestamp: '2026-06-10T10:00:00Z', payload: META },
-    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'valid line' } },
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:01Z', payload: { type: 'user_message', message: 'before' } },
   ]);
-  appendFileSync(path, '{not valid json}\n');
+  appendFileSync(path, TORN_LINE + JSON.stringify(
+    { type: 'event_msg', timestamp: '2026-06-10T10:00:03Z', payload: { type: 'agent_message', message: 'after' } },
+  ) + '\n');
   const result = drain(parse({ key: path, sessionId: '' }, null));
-  assert.deepEqual(result.values, []);
-  assert.equal(result.ret, null, 'no checkpoint is published for a corrupt first sight');
+  assert.deepEqual(messageUuids(result.values), [`codex:${META.id}:000002`, `codex:${META.id}:000004`]);
+  assert.ok(result.values.some(v => v.kind === 'session'), 'the session is indexed');
+  assert.ok(result.ret, 'a checkpoint is published');
 });
 
 test('codex parse() heals a touched-but-unchanged source instead of re-fingerprinting forever', () => {

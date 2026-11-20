@@ -187,12 +187,12 @@ test('codex incremental build heals a touched-but-unchanged rollout', () => {
   assert.equal(c.msgs, 2, 'a second touch converges the same way');
 });
 
-// A torn write completed by a later append becomes a "complete but invalid"
-// JSONL line. The freeze stays fail-closed, but every incremental build must
-// surface the frozen source as a skipped-file warning, and repairing the
-// source resumes indexing.
-test('codex incremental build surfaces a frozen malformed rollout and resumes after repair', () => {
-  const home = makeTempDir('obelisk-codex-malformed-freeze-');
+// Codex's resume loader skips a JSONL line that does not parse. A writer
+// killed mid-record leaves such a torn fragment; the restarted writer
+// newline-terminates it and keeps appending. Indexing must keep up with the
+// records after it, as Codex itself does.
+test('codex incremental build indexes the records after a torn line', () => {
+  const home = makeTempDir('obelisk-codex-torn-line-');
   const dir = join(home, '.codex', 'sessions', '2026', '06', '15');
   mkdirSync(dir, { recursive: true });
   const jsonl = join(dir, `rollout-2026-06-15T10-00-00-${ID}.jsonl`);
@@ -201,29 +201,16 @@ test('codex incremental build surfaces a frozen malformed rollout and resumes af
   assert.equal(runRuntime(['--build'], home).status, 0);
   assert.equal(codexCounts(home).msgs, 2);
 
-  appendFileSync(jsonl, '{not valid json}\n');
+  appendFileSync(jsonl, '{"timestamp":"2026-06-15T10:01:00Z","ordinal":4,\n'
+    + evt('user_message', 'followup after torn line', '2026-06-15T10:02:00Z') + '\n');
   clearDebounce(home);
-  let c = codexCounts(home);
-  assert.equal(c.msgs, 2, 'the frozen rollout keeps its indexed rows');
-
-  // The same corrupt source keeps surfacing the skipped-file warning on
-  // every incremental build instead of failing silently.
-  clearDebounce(home);
+  writeFileSync(join(home, 'q.mjs'), 'return sql("SELECT COUNT(*) c FROM messages WHERE source=\'codex\'")[0].c;');
   const r = runRuntime(['--query', join(home, 'q.mjs')], home);
   assert.equal(r.status, 0, r.stderr || r.stdout);
-  assert.match(r.stderr, /Malformed JSONL line: incremental indexing is frozen/, 'the CLI surfaces the frozen source');
-
-  // Repair the source: the same prefix plus a valid appended message.
-  writeFileSync(jsonl, [
-    metaLine(),
-    evt('user_message', 'codex hello', '2026-06-15T10:00:01Z'),
-    evt('agent_message', 'codex reply', '2026-06-15T10:00:02Z'),
-    evt('user_message', 'followup after repair', '2026-06-15T10:02:00Z'),
-  ].join('\n') + '\n');
-  clearDebounce(home);
-  c = codexCounts(home);
-  assert.equal(c.msgs, 3, 'a repaired rollout resumes indexing');
-  assert.equal(c.hits, 1, 'the repaired append is searchable');
+  assert.doesNotMatch(r.stderr, /Malformed JSONL line/);
+  const c = codexCounts(home);
+  assert.equal(c.msgs, 3, 'the record after the torn line is indexed');
+  assert.equal(c.hits, 1, 'and is searchable');
 });
 
 // RFC #172: the CLI's pre-query refresh is a full-inventory pass and, for a
